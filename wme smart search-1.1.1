@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         WME Smart Search
 // @namespace    https://github.com/dinkaftac/wme-share
-// @version      1.1.1
-// @description  Enhances the WME search box to accept coordinates, DMS, Plus Codes, and URLs from multiple map providers.
+// @version      1.2.1
+// @description  Enhances the WME search box to accept coordinates, DMS, Plus Codes, segment IDs, and URLs from multiple map providers.
 // @author       dinkaftac
 // @match        https://www.waze.com/editor*
 // @match        https://www.waze.com/*/editor*
@@ -120,6 +120,12 @@
     }
 
     // ------------------------------------------------------------------
+    // Segment IDs: 487699020, "segment 487699020", or several separated by commas/spaces
+    // ------------------------------------------------------------------
+    const SEG_RE = /^(?:seg(?:ment)?s?\s*(?:ids?)?\s*[:=#]?\s*)?(\d{6,10}(?:(?:\s*[,;]\s*|\s+)\d{6,10})*)$/i;
+    const segIds = text => [...new Set(text.match(/\d+/g).map(Number))];
+
+    // ------------------------------------------------------------------
     // URL parsing
     // ------------------------------------------------------------------
     function parseUrl(url) {
@@ -139,6 +145,12 @@
             && (m = /\/ul\/h([0-9bcdefghjkmnpqrstuvwxyz]{4,12})(?:[\/?#]|$)/i.exec(d) || /[?&]h=([0-9bcdefghjkmnpqrstuvwxyz]{4,12})(?:&|$)/i.exec(d))) {
             const g = decodeGeohash(m[1]);
             if (g) return g;
+        }
+
+        // WME permalink with segments=: select them (lat/lon in the link are used if present)
+        if (/(^|\.)waze\.com$/i.test(host) && /\/editor/i.test(d) && (m = /[?&]segments=(\d+(?:,\d+)*)/.exec(d))) {
+            const center = result(q(/[?&]lat=(-?\d+\.?\d*)/), q(/[?&]lon=(-?\d+\.?\d*)/), q(/[?&](?:zoomLevel|zoom)=(\d+)/), 'Permalink');
+            return { segments: segIds(m[1]), center, src: 'Permalink' };
         }
 
         if (/yandex\./i.test(host)) {
@@ -223,12 +235,12 @@
         try { const c = sdk.Map.getMapCenter(); return { lat: c.lat, lon: c.lon }; } catch (e) { return null; }
     }
 
-    // Returns {lat,lon,zoom,src,alt?}, {short:url}, or null
+    // Returns {lat,lon,zoom,src,alt?}, {segments:[id],center?,src}, {short:url}, or null
     function parseInput(raw) {
         const s = (raw || '').trim();
         if (!s || s.length > 2000) return null;
 
-        // Every supported input (coordinates, DMS, Plus Code, URL) contains a digit.
+        // Every supported input (coordinates, DMS, Plus Code, segment ID, URL) contains a digit.
         // Plain sentences with spaces are ignored so ordinary searches are never touched.
         if (s.includes(' ') && !/\d/.test(s)) return null;
 
@@ -236,6 +248,8 @@
         if (/^(https?:\/\/|geo:)/i.test(s)) return parseUrl(s);
         const link = /(https?:\/\/\S+|geo:\S+)/i.exec(s);   // a link buried in other text
         if (link) return parseUrl(link[1]);
+        const seg = SEG_RE.exec(s);
+        if (seg) return { segments: segIds(seg[1]), src: 'Segment ID' };
         const tok = s.split(/\s+/)[0];
         if (/^[23456789CFGHJMPQRVWX]{2,8}\+[23456789CFGHJMPQRVWX]{0,7}$/i.test(tok)) return decodePlusCode(tok, mapCenter());
         if (/[°º]/.test(s)) return parseDms(s);
@@ -286,7 +300,8 @@
     // It never touches the WME search box, so WME cannot pick a suggestion over it.
     // ------------------------------------------------------------------
     const HOOK_WME_BOX = false;   // set true to also intercept paste/Enter in the WME search box itself
-    const POS_KEY = 'wme-smart-search:bar-pos';
+    const POS_KEY = 'wme-smart-search:bar-pos';        // old format, read once to migrate
+    const OFFSET_KEY = 'wme-smart-search:bar-offset';
     const MIN_KEY = 'wme-smart-search:panel-min';
     let panel = null, inputEl = null;
 
@@ -304,11 +319,59 @@
         return { left, top };
     }
 
-    function restorePos() {
-        let p = null;
-        try { p = JSON.parse(store.get(POS_KEY)); } catch (e) { /* corrupt */ }
-        if (p && isFinite(p.left) && isFinite(p.top)) placePanel(p.left, p.top);
-        else placePanel((window.innerWidth - (panel.offsetWidth || 400)) / 2, 60);   // first run: top centre
+    // Top-left of the visible map. Panels covering the map's left edge push it to their right edge.
+    function mapFrame() {
+        const el = document.getElementById('map');
+        const mr = el && el.getBoundingClientRect();
+        if (!mr || mr.width < 50) return null;
+        let left = mr.left;
+        ['#edit-panel', '#sidebar', '.sidebar']
+            .map(sel => document.querySelector(sel))
+            .filter(n => n && getComputedStyle(n).visibility !== 'hidden')
+            .map(n => n.getBoundingClientRect())
+            .sort((a, b) => a.left - b.left)
+            .forEach(r => {
+                if (r.width > 0 && r.left <= left + 1 && r.right > left && r.right < mr.right) left = r.right;
+            });
+        return { left, top: mr.top, width: mr.right - left };
+    }
+
+    let offset = null;      // panel position measured from the visible map's top-left: { dx, dy }
+    let dragging = false;
+
+    function readJson(k) {
+        try { return JSON.parse(store.get(k)); } catch (e) { return null; }
+    }
+
+    function anchoredPlace() {
+        if (!panel || dragging) return;
+        const f = mapFrame();
+        if (!offset) {
+            const saved = readJson(OFFSET_KEY);
+            if (saved && isFinite(saved.dx) && isFinite(saved.dy)) offset = saved;
+        }
+        if (!offset && f) {
+            const old = readJson(POS_KEY);   // position saved by 1.2.0 and earlier (screen coordinates)
+            if (old && isFinite(old.left) && isFinite(old.top)) {
+                offset = { dx: old.left - f.left, dy: old.top - f.top };
+                store.set(OFFSET_KEY, JSON.stringify(offset));
+            } else {                         // first run: top centre of the visible map
+                offset = { dx: (f.width - (panel.offsetWidth || 400)) / 2, dy: 8 };
+            }
+        }
+        if (f && offset) placePanel(f.left + offset.dx, f.top + offset.dy);
+        else placePanel(parseFloat(panel.style.left) || 20, parseFloat(panel.style.top) || 60);
+    }
+
+    // The map element may keep its size while the sidebar opens or closes, so compare positions on a timer.
+    function watchFrame() {
+        let last = '';
+        setInterval(() => {
+            const f = mapFrame();
+            if (!f || dragging) return;
+            const key = [f.left, f.top, f.width].map(Math.round).join(',');
+            if (key !== last) { last = key; anchoredPlace(); }
+        }, 200);
     }
 
     // Drag from the pin (the grip) or from any empty part of the bar. A press on the pin that does not move
@@ -324,12 +387,18 @@
             const move = e => {
                 if (!moved && Math.abs(e.clientX - x0) + Math.abs(e.clientY - y0) < 4) return;   // ignore tiny jitter
                 moved = true;
+                dragging = true;
                 pos = placePanel(e.clientX - dx, e.clientY - dy);
             };
             const up = () => {
                 document.removeEventListener('pointermove', move);
                 document.removeEventListener('pointerup', up);
-                if (pos) store.set(POS_KEY, JSON.stringify(pos));
+                dragging = false;
+                const f = pos && mapFrame();
+                if (f) {
+                    offset = { dx: pos.left - f.left, dy: pos.top - f.top };
+                    store.set(OFFSET_KEY, JSON.stringify(offset));
+                }
                 if (onGrip && !moved && onGripClick) onGripClick();
             };
             document.addEventListener('pointermove', move);
@@ -416,13 +485,13 @@
         pinBtn.title = min ? 'Click to open, drag to move' : 'Drag to move, click to collapse';
         store.set(MIN_KEY, min ? '1' : '0');
         if (min) clearTimeout(idleTimer); else startIdle();
-        placePanel(parseFloat(panel.style.left) || 0, parseFloat(panel.style.top) || 0);   // keep it on screen
+        anchoredPlace();   // keep it on screen
     }
 
     // Parse what is in the input and jump. swap = read an ambiguous pair as lon, lat.
     function submit(swap) {
         const text = (inputEl.value || '').trim();
-        if (!text) { setStatus('Paste coordinates, a Plus Code or a map link', false); return; }
+        if (!text) { setStatus('Paste coordinates, a Plus Code, a segment ID or a map link', false); return; }
         const r = parseInput(text);
         dbg('panel', JSON.stringify(text.slice(0, 80)), r ? 'recognised' : 'not recognised');
         if (!r) { setStatus('Not recognised: ' + text.slice(0, 40), true); return; }
@@ -445,7 +514,7 @@
 
         inputEl = document.createElement('input');
         inputEl.type = 'text';
-        inputEl.placeholder = 'lat, lon • Plus Code • map link';
+        inputEl.placeholder = 'lat, lon • segment ID • map link';
         inputEl.autocomplete = 'off';
         inputEl.spellcheck = false;
         inputEl.style.cssText = 'box-sizing:border-box;height:26px;width:230px;min-width:80px;flex:0 1 230px;padding:0 8px;border:1px solid #546e7a;border-radius:4px;background:#37474f;color:#fff;font:inherit;cursor:text';
@@ -488,8 +557,9 @@
         makeDraggable(panel, pinBtn, () => setMinimised(!collapsed));
         document.body.appendChild(panel);
         setMinimised(store.get(MIN_KEY) === '1');
-        restorePos();
-        window.addEventListener('resize', () => placePanel(parseFloat(panel.style.left) || 0, parseFloat(panel.style.top) || 0));
+        anchoredPlace();
+        watchFrame();
+        window.addEventListener('resize', anchoredPlace);
     }
 
     function apply(r) {
@@ -501,8 +571,77 @@
         setResult(r);
     }
 
+    // Point halfway along a segment's line.
+    function midPoint(coords) {
+        const lengths = coords.slice(1).map((p, i) =>
+            Math.hypot((p[0] - coords[i][0]) * Math.cos(p[1] * Math.PI / 180), p[1] - coords[i][1]));
+        let left = lengths.reduce((a, b) => a + b, 0) / 2;
+        for (let i = 0; i < lengths.length; i++) {
+            if (lengths[i] > 0 && left <= lengths[i]) {
+                const f = left / lengths[i], a = coords[i], b = coords[i + 1];
+                return { lon: a[0] + (b[0] - a[0]) * f, lat: a[1] + (b[1] - a[1]) * f };
+            }
+            left -= lengths[i];
+        }
+        return { lon: coords[0][0], lat: coords[0][1] };
+    }
+
+    const SEG_ZOOM = 17;           // zoom used when jumping to a segment ID
+    const SEG_WAIT_MS = 15000;     // how long to wait for the segment to load after moving
+    let jobId = 0;                 // a newer search cancels an older pending one
+    const sleep = ms => new Promise(res => setTimeout(res, ms));
+
+    // Find the segment(s), move there, wait for the map data, then select.
+    async function goToSegments(r) {
+        const job = jobId, ids = r.segments;
+        const label = ids.length > 1 ? ids.length + ' segments' : 'segment ' + ids[0];
+        if (!sdk) { setStatus('WME is still loading, try again in a moment', true); return; }
+        try {
+            let target = r.center;
+            if (!target) {
+                if (typeof sdk.DataModel.Segments.findSegment !== 'function') {
+                    setStatus('This WME version cannot search by segment ID', true); return;
+                }
+                setStatus('Searching ' + label + '…', false);
+                for (const id of ids) {          // first ID that can be found decides where to go
+                    try {
+                        const found = await sdk.DataModel.Segments.findSegment({ segmentId: id });
+                        const p = midPoint(found.geometry.coordinates);
+                        target = result(p.lat, p.lon, SEG_ZOOM, 'Segment');
+                    } catch (e) { dbg('findSegment', id, e.message); }
+                    if (job !== jobId) return;
+                    if (target) break;
+                }
+                if (!target) { setStatus('Not found: ' + label, true); return; }
+            }
+            const zoom = Math.max(16, target.zoom);   // lower zooms do not load every road type
+            sdk.Map.setMapCenter({ lonLat: { lat: target.lat, lon: target.lon }, zoomLevel: zoom });
+            clearMarker();
+            setStatus('Loading ' + label + '…', false);
+
+            const isLoaded = id => !!sdk.DataModel.Segments.getById({ segmentId: id });
+            const end = Date.now() + SEG_WAIT_MS;
+            let loaded = [];
+            do {
+                await sleep(400);
+                if (job !== jobId) return;
+                loaded = ids.filter(isLoaded);
+            } while (loaded.length < ids.length && Date.now() < end);
+
+            if (!loaded.length) { setStatus('Moved there, but could not load ' + label, true); return; }
+            sdk.Editing.setSelection({ selection: { ids: loaded, objectType: 'segment' } });
+            const name = loaded.length === 1 && ids.length === 1 ? 'Segment ' + loaded[0]
+                : loaded.length + ' of ' + ids.length + ' segments';
+            setResult({ lat: target.lat, lon: target.lon, zoom, src: name });
+        } catch (e) {
+            if (job === jobId) setStatus('Could not select ' + label + ': ' + e.message, true);
+        }
+    }
+
     function run(r, swap) {
         if (!r) return;
+        jobId++;
+        if (r.segments) { goToSegments(r); return; }
         if (r.short) {
             GM_xmlhttpRequest({
                 method: 'GET', url: r.short, timeout: 10000,
@@ -510,7 +649,7 @@
                 onload: res => {
                     const final = res.finalUrl || r.short;
                     const p = parseUrl(final);
-                    if (p && !p.short) { setStatus('', false); apply(p); return; }
+                    if (p && !p.short) { setStatus('', false); run(p, false); return; }
                     const t = res.responseText || '';   // Apple short pages carry place:location meta tags
                     const la = /place:location:latitude"\s+content="(-?\d+\.?\d*)"/.exec(t), lo = /place:location:longitude"\s+content="(-?\d+\.?\d*)"/.exec(t);
                     if (la && lo) { setStatus('', false); apply(result(la[1], lo[1], 18, 'Apple Maps')); return; }
