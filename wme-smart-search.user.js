@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Smart Search
 // @namespace    https://github.com/dinkaftac/wme-share
-// @version      1.2.2
+// @version      1.2.3
 // @description  Enhances the WME search box to accept coordinates, DMS, Plus Codes, segment IDs, and URLs from multiple map providers.
 // @author       dinkaftac
 // @match        https://www.waze.com/editor*
@@ -480,7 +480,7 @@
     function setMinimised(min) {
         if (!panel) return;
         collapsed = min;
-        [inputEl, goBtn, swapBtn].forEach(el => { el.style.display = min ? 'none' : ''; });
+        [inputEl, clearBtn, goBtn, swapBtn].forEach(el => { el.style.display = min ? 'none' : ''; });
         infoEl.style.display = (min || !infoEl.firstChild) ? 'none' : 'inline-flex';
         pinBtn.title = min ? 'Click to open, drag to move' : 'Drag to move, click to collapse';
         store.set(MIN_KEY, min ? '1' : '0');
@@ -499,7 +499,7 @@
         run(r, swap);
     }
 
-    let goBtn = null, swapBtn = null, pinBtn = null, infoEl = null, collapsed = false;
+    let clearBtn = null, goBtn = null, swapBtn = null, pinBtn = null, infoEl = null, collapsed = false;
 
     function buildPanel() {
         if (panel || !document.body) return;
@@ -519,20 +519,25 @@
         inputEl.spellcheck = false;
         inputEl.style.cssText = 'box-sizing:border-box;height:26px;width:230px;min-width:80px;flex:0 1 230px;padding:0 8px;border:1px solid #546e7a;border-radius:4px;background:#37474f;color:#fff;font:inherit;cursor:text';
 
+        clearBtn = document.createElement('button');
+        clearBtn.textContent = 'Clear';
+        clearBtn.title = 'Empty the box for a new link';
         goBtn = document.createElement('button');
         goBtn.textContent = 'Go';
         goBtn.title = 'Go to the location (Enter)';
         swapBtn = document.createElement('button');
         swapBtn.textContent = '⇄';
         swapBtn.title = 'Read as lon, lat instead (Shift+Enter)';
-        [goBtn, swapBtn].forEach(b => { b.style.cssText = BTN_CSS; });
+        [clearBtn, goBtn, swapBtn].forEach(b => { b.type = 'button'; b.style.cssText = BTN_CSS; });
+        clearBtn.style.background = '#546e7a';
+        clearBtn.onclick = () => { inputEl.value = ''; setInfo(null); inputEl.focus(); };
         goBtn.onclick = () => submit(false);
         swapBtn.onclick = () => submit(true);
 
         infoEl = document.createElement('span');
         infoEl.style.cssText = 'display:none;align-items:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0';
 
-        [pinBtn, inputEl, goBtn, swapBtn, infoEl].forEach(el => panel.appendChild(el));
+        [pinBtn, inputEl, clearBtn, goBtn, swapBtn, infoEl].forEach(el => panel.appendChild(el));
 
         // Keep key presses inside the bar away from WME's keyboard shortcuts.
         ['keydown', 'keyup', 'keypress'].forEach(t => panel.addEventListener(t, e => e.stopPropagation()));
